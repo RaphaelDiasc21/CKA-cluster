@@ -1,0 +1,217 @@
+# ---------------------------------------------------------------------------
+# PLAY 0 - Wait for the freshly created instances
+# ---------------------------------------------------------------------------
+- name: Aguardar as máquinas ficarem acessíveis
+  hosts: k8s
+  gather_facts: false
+
+  tasks:
+    - name: Aguardar SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Aguardar o cloud-init terminar (libera o lock do apt)
+      ansible.builtin.command: cloud-init status --wait
+      become: true
+      changed_when: false
+      # rc 2 = finished with recoverable errors (e.g. a deprecated config key);
+      # boot is done and apt is free, so only rc 1 (critical failure) is fatal
+      failed_when: cloud_init.rc not in [0, 2]
+      register: cloud_init
+
+- name: Preparar todos os nós para o Kubernetes
+  hosts: k8s
+  become: true
+  vars:
+    k8s_version: "v1.37"
+
+  tasks:
+    # --- Swap ---
+    - name: Desligar swap
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+      changed_when: true
+
+    - name: Remover swap do fstab (persistente)
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s.*)$'
+        replace: '# \1'
+
+    # --- Linux modules  ---
+    - name: Load overlay and br_netfilter
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+        persistent: present
+      loop:
+        - overlay
+        - br_netfilter
+
+    # --- Kernel parameters ---
+    - name: Setup sysctl
+      ansible.posix.sysctl:
+        name: "{{ item }}"
+        value: "1"
+        sysctl_file: /etc/sysctl.d/k8s.conf
+        reload: true
+      loop:
+        - net.ipv4.ip_forward
+        - net.bridge.bridge-nf-call-iptables
+        - net.bridge.bridge-nf-call-ip6tables
+
+    - name: Install dependencies
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gpg
+          - containerd
+        state: present
+        update_cache: true
+
+    - name: Create containerd directory
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        mode: "0755"
+
+    - name: Setup containerd
+      ansible.builtin.shell: containerd config default > /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+      notify: Restart containerd
+
+    - name: Setup SystemdCgroup
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+      notify: Restart containerd
+
+    - name: Enable containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: started
+        enabled: true
+
+    # --- Kubernetes ---
+    - name: Create /etc/apt/keyrings
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Kubernetes repo key
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key"
+        dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+        mode: "0644"
+
+    - name: Add repository Kubernetes to apt
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /"
+        filename: kubernetes
+        state: present
+
+    - name: Install kubelet, kubeadm, kubectl and cri-tools
+      ansible.builtin.apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+          - cri-tools
+        state: present
+        update_cache: true
+
+    - name: Mark versions
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+    - name: Enable kubelet
+      ansible.builtin.systemd:
+        name: kubelet
+        enabled: true
+
+  handlers:
+    - name: Restart containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+
+# ---------------------------------------------------------------------------
+# PLAY 2 - Kubeadm init
+# ---------------------------------------------------------------------------
+- name: Init control plane
+  hosts: controlplane
+  become: true
+  vars:
+    pod_network_cidr: "10.244.0.0/16"
+    kubeconfig_user: "{{ ansible_user }}"
+
+  tasks:
+    - name: Verify cluster status
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: admin_conf
+
+    - name: kubeadm init
+      ansible.builtin.command: >
+        kubeadm init
+        --pod-network-cidr={{ pod_network_cidr }}
+        --apiserver-advertise-address={{ ansible_default_ipv4.address }}
+        --apiserver-cert-extra-sans={{ ansible_host }}
+      when: not admin_conf.stat.exists
+
+    - name: Create ~/.kube
+      ansible.builtin.file:
+        path: "/home/{{ kubeconfig_user }}/.kube"
+        state: directory
+        owner: "{{ kubeconfig_user }}"
+        group: "{{ kubeconfig_user }}"
+        mode: "0700"
+
+    - name: Copy admin.conf to ~/.kube/config
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "/home/{{ kubeconfig_user }}/.kube/config"
+        remote_src: true
+        owner: "{{ kubeconfig_user }}"
+        group: "{{ kubeconfig_user }}"
+        mode: "0600"
+
+    - name: Instal Flannel
+      ansible.builtin.command: >
+        kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf  
+      register: flannel
+      changed_when: "'created' in flannel.stdout or 'configured' in flannel.stdout"
+
+    - name: Generate join command
+      ansible.builtin.command: kubeadm token create --print-join-command
+      register: join_cmd
+      changed_when: false
+
+# ---------------------------------------------------------------------------
+# PLAY 3 - Workers: join no cluster
+# ---------------------------------------------------------------------------
+- name: Adicionar workers ao cluster
+  hosts: workers
+  become: true
+
+  tasks:
+    - name: Verificar se o nó já está no cluster
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: kubeadm join
+      ansible.builtin.command: "{{ hostvars[groups['controlplane'][0]].join_cmd.stdout }}"
+      when: not kubelet_conf.stat.exists
